@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no"
+    />
+    <title>PoseCamera 引导测试</title>
+    <!-- 不让浏览器去要网站图标，否则每次都会多一个 404 请求。 -->
+    <link rel="icon" href="data:," />
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+        --safe-top: env(safe-area-inset-top, 0px);
+        --safe-bottom: env(safe-area-inset-bottom, 0px);
+        --panel: rgba(18, 18, 20, 0.78);
+        --accent: #0a84ff;
+      }
+
+      * {
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+        color: #fff;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      button,
+      select,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+
+      button {
+        min-height: 44px;
+        padding: 0 14px;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.12);
+      }
+
+      button.primary {
+        border-color: transparent;
+        background: var(--accent);
+        font-size: 18px;
+        font-weight: 600;
+      }
+
+      button:disabled {
+        opacity: 0.4;
+      }
+
+      #stage {
+        position: fixed;
+        inset: 0;
+        background: #000;
+      }
+
+      #stage canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+
+      /* 视频元素只用来解码，不直接显示；完全 display:none 时部分手机浏览器不出帧。 */
+      #cameraVideo {
+        position: absolute;
+        left: -2px;
+        top: -2px;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .panel {
+        position: fixed;
+        left: 12px;
+        right: 12px;
+        z-index: 20;
+        padding: 16px;
+        border-radius: 16px;
+        background: var(--panel);
+      }
+
+      #startScreen {
+        top: 50%;
+        transform: translateY(-50%);
+        text-align: center;
+      }
+
+      #startScreen p {
+        margin: 8px 0 20px;
+        color: rgba(255, 255, 255, 0.7);
+        font-size: 14px;
+        line-height: 1.5;
+      }
+
+      #startScreen button,
+      #startScreen label {
+        display: block;
+        width: 100%;
+        margin-bottom: 12px;
+      }
+
+      #startScreen label {
+        min-height: 44px;
+        padding: 11px 0;
+        border: 1px dashed rgba(255, 255, 255, 0.35);
+        border-radius: 10px;
+        color: rgba(255, 255, 255, 0.7);
+        font-size: 14px;
+      }
+
+      #startScreen input {
+        display: none;
+      }
+
+      #controlBar {
+        position: fixed;
+        top: var(--safe-top);
+        left: 0;
+        right: 0;
+        z-index: 20;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 8px 12px;
+        background: var(--panel);
+      }
+
+      .row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .segmented {
+        display: flex;
+        flex: none;
+      }
+
+      .segmented button {
+        border-radius: 0;
+      }
+
+      .segmented button:first-child {
+        border-radius: 10px 0 0 10px;
+      }
+
+      .segmented button:last-child {
+        border-radius: 0 10px 10px 0;
+        margin-left: -1px;
+      }
+
+      .segmented button.selected {
+        background: #fff;
+        color: #000;
+      }
+
+      select {
+        flex: 1;
+        min-width: 0;
+        min-height: 44px;
+        padding: 0 8px;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.12);
+      }
+
+      #captureTools {
+        top: calc(var(--safe-top) + 112px);
+      }
+
+      #captureTools input {
+        width: 100%;
+        min-height: 44px;
+        margin-bottom: 8px;
+        padding: 0 12px;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 10px;
+        background: rgba(0, 0, 0, 0.3);
+      }
+
+      #captureTools button {
+        width: 100%;
+        margin-bottom: 8px;
+      }
+
+      #statusBanner {
+        position: fixed;
+        top: calc(var(--safe-top) + 118px);
+        left: 50%;
+        z-index: 15;
+        transform: translateX(-50%);
+        padding: 10px 16px;
+        border-radius: 12px;
+        background: rgba(0, 0, 0, 0.6);
+        font-size: 16px;
+        white-space: nowrap;
+      }
+
+      #debugPanel {
+        position: fixed;
+        top: calc(var(--safe-top) + 172px);
+        right: 12px;
+        z-index: 15;
+        margin: 0;
+        color: #ffd60a;
+        font-size: 12px;
+        line-height: 1.4;
+        text-align: right;
+        text-shadow: 0 0 4px #000;
+      }
+
+      #bottomBar {
+        position: fixed;
+        right: 12px;
+        bottom: calc(var(--safe-bottom) + 12px);
+        left: 12px;
+        z-index: 20;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+      }
+
+      #scoreDisplay {
+        font-size: 44px;
+        font-weight: 700;
+        line-height: 1;
+        text-shadow: 0 0 8px #000;
+      }
+
+      #hintDisplay {
+        min-height: 24px;
+        font-size: 18px;
+        text-align: center;
+        text-shadow: 0 0 6px #000;
+      }
+
+      #holdProgressBar {
+        width: 180px;
+        height: 6px;
+        overflow: hidden;
+        border-radius: 3px;
+        background: rgba(255, 255, 255, 0.25);
+      }
+
+      #holdProgressFill {
+        width: 0;
+        height: 100%;
+        background: #34c759;
+      }
+
+      #shutterButton {
+        width: 74px;
+        height: 74px;
+        min-height: 74px;
+        padding: 4px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.3);
+      }
+
+      #shutterButton::after {
+        content: "";
+        display: block;
+        width: 100%;
+        height: 100%;
+        border-radius: 50%;
+        background: #fff;
+      }
+
+      .spacer {
+        width: 120px;
+      }
+
+      #photoDialog {
+        top: 50%;
+        transform: translateY(-50%);
+      }
+
+      #photoDialog img {
+        display: block;
+        width: 100%;
+        max-height: 60vh;
+        object-fit: contain;
+        margin-bottom: 12px;
+        background: #000;
+      }
+
+      #photoDialog button {
+        flex: 1;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage">
+      <video id="cameraVideo" playsinline muted autoplay></video>
+      <canvas id="videoCanvas"></canvas>
+      <canvas id="overlayCanvas"></canvas>
+    </div>
+
+    <div id="startScreen" class="panel">
+      <h1>PoseCamera 引导测试</h1>
+      <p>这是测试页，不是最终 App。摄像头画面只在这台手机上处理，不会上传。</p>
+      <button id="startCameraButton" class="primary">开启摄像头</button>
+      <label>
+        或者用一张照片测试
+        <input id="photoFileInput" type="file" accept="image/*" />
+      </label>
+    </div>
+
+    <header id="controlBar" hidden>
+      <div class="row">
+        <div class="segmented">
+          <button id="guideModeButton" class="selected">引导</button>
+          <button id="captureModeButton">采集</button>
+        </div>
+        <select id="templateSelect" aria-label="姿势模板"></select>
+      </div>
+      <div class="row">
+        <button id="switchCameraButton">切到后置</button>
+        <button id="swapSidesButton">左右：已校正</button>
+        <button id="skeletonButton">骨架：关</button>
+      </div>
+    </header>
+
+    <div id="captureTools" class="panel" hidden>
+      <input id="templateNameInput" type="text" placeholder="给这个姿势起个名字" maxlength="20" />
+      <button id="saveTemplateButton" class="primary">把当前姿势存为模板</button>
+      <button id="deleteTemplateButton">删除当前选中的模板</button>
+    </div>
+
+    <div id="statusBanner" hidden></div>
+    <pre id="debugPanel" hidden></pre>
+
+    <footer id="bottomBar" hidden>
+      <div id="scoreDisplay">--</div>
+      <div id="hintDisplay"></div>
+      <div id="holdProgressBar"><div id="holdProgressFill"></div></div>
+      <div class="row">
+        <button id="autoShutterButton">自动拍照：开</button>
+        <button id="shutterButton" aria-label="拍照"></button>
+        <span class="spacer"></span>
+      </div>
+    </footer>
+
+    <div id="photoDialog" class="panel" hidden>
+      <img id="photoPreview" alt="刚拍的照片" />
+      <div class="row">
+        <button id="savePhotoButton" class="primary">存储到照片</button>
+        <button id="closePhotoButton">关闭</button>
+      </div>
+    </div>
+
+    <script type="module" src="./bundle.js"></script>
+  </body>
+</html>
