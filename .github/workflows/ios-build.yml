@@ -1,0 +1,80 @@
+name: iOS 云构建
+
+# 这台开发机是 Windows，没有 Xcode。推到 main 之后在这里用 GitHub 的 macOS 机器
+# 编出未签名的安装包（.ipa），再把安装包挂到 Release「latest-build」上。
+# 本机下载后用 Sideloadly 和自己的 Apple ID 免费签名，装到 iPhone 上。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'App.tsx'
+      - 'index.ts'
+      - 'app.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'src/**'
+      - 'modules/**'
+      - '.github/workflows/ios-build.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: 生成 iOS 工程
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: 安装 CocoaPods 依赖
+        run: pod install
+        working-directory: ios
+
+      - name: 编译 Release（不签名）
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace ios/PoseCamera.xcworkspace \
+            -scheme PoseCamera \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 打成未签名的 ipa
+        run: |
+          mkdir -p Payload
+          cp -R ios/build/Build/Products/Release-iphoneos/PoseCamera.app Payload/
+          zip -qry PoseCamera.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PoseCamera-unsigned-ipa
+          path: PoseCamera.ipa
+
+      - name: 更新 Release 上的安装包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest-build >/dev/null 2>&1 || \
+            gh release create latest-build --title "最新安装包" --notes "推送到 main 后自动更新。下载 PoseCamera-unsigned.ipa，用 Sideloadly 签名后装到 iPhone。"
+          gh release upload latest-build PoseCamera.ipa --clobber
