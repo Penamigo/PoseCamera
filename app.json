@@ -8,7 +8,10 @@
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.posecamera.app"
+      "bundleIdentifier": "com.posecamera.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "用摄像头识别你现在的姿势，并显示照着摆的引导和拍照提示。"
+      }
     },
     "android": {
       "package": "com.posecamera.app",
