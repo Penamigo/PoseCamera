@@ -37,6 +37,14 @@ export type {
   Pose,
 } from './poseModel';
 export type { Framing, PoseTemplate } from './poseTemplate';
+export { buildSilhouette } from './silhouette';
+export type {
+  SilhouetteCircle,
+  SilhouettePart,
+  SilhouettePolygon,
+  SilhouetteShape,
+  SilhouetteStroke,
+} from './silhouette';
 export {
   DEFAULT_SCENE_SWITCH_CONFIG,
   createSceneSwitchStatus,

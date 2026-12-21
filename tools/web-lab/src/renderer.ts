@@ -1,29 +1,19 @@
 import {
   DEFAULT_GUIDANCE_OPTIONS,
   KeypointIndex,
-  type BoneName,
+  buildSilhouette,
+  distanceBetween,
   type GuidanceFrame,
   type Pose,
+  type SilhouetteShape,
 } from '../../../src/core';
 import { enginePointToCanvasPoint, type ViewLayout } from './viewLayout';
 
-const GHOST_ALPHA = 0.85;
-
-/** 每根骨头两端对应的关键点，用来决定骨头的颜色。中点类的骨头取靠近躯干的那一端。 */
-const BONE_KEYPOINT_INDICES: Readonly<Record<BoneName, readonly [number | null, number | null]>> = {
-  shoulders: [KeypointIndex.LeftShoulder, KeypointIndex.RightShoulder],
-  hips: [KeypointIndex.LeftHip, KeypointIndex.RightHip],
-  torso: [KeypointIndex.LeftHip, KeypointIndex.RightHip],
-  neck: [KeypointIndex.Nose, null],
-  leftUpperArm: [KeypointIndex.LeftShoulder, KeypointIndex.LeftElbow],
-  leftForearm: [KeypointIndex.LeftElbow, KeypointIndex.LeftWrist],
-  rightUpperArm: [KeypointIndex.RightShoulder, KeypointIndex.RightElbow],
-  rightForearm: [KeypointIndex.RightElbow, KeypointIndex.RightWrist],
-  leftThigh: [KeypointIndex.LeftHip, KeypointIndex.LeftKnee],
-  leftShin: [KeypointIndex.LeftKnee, KeypointIndex.LeftAnkle],
-  rightThigh: [KeypointIndex.RightHip, KeypointIndex.RightKnee],
-  rightShin: [KeypointIndex.RightKnee, KeypointIndex.RightAnkle],
-};
+/** 剪影外面一圈深色边的透明度和粗细，让它在亮背景上也看得清。 */
+const SILHOUETTE_OUTLINE_ALPHA = 0.5;
+const SILHOUETTE_OUTLINE_COLOR = '#000';
+const SILHOUETTE_OUTLINE_WIDTH = 2;
+const SILHOUETTE_FILL_ALPHA = 0.65;
 
 const DEBUG_BONE_KEYPOINT_INDICES: readonly (readonly [number, number])[] = [
   [KeypointIndex.LeftShoulder, KeypointIndex.RightShoulder],
@@ -158,7 +148,83 @@ export function drawDebugSkeleton(
   });
 }
 
-/** 画引导小人，每段骨头按离目标有多远着色。小人跟着本人走，所以看起来像贴在身上。 */
+function traceSilhouetteShape(
+  context: CanvasRenderingContext2D,
+  shape: SilhouetteShape,
+  layout: ViewLayout,
+): void {
+  if (shape.kind === 'stroke') {
+    const start = enginePointToCanvasPoint(layout, shape.start);
+    const end = enginePointToCanvasPoint(layout, shape.end);
+    context.beginPath();
+    context.moveTo(start.x, start.y);
+    context.lineTo(end.x, end.y);
+    return;
+  }
+  if (shape.kind === 'circle') {
+    const center = enginePointToCanvasPoint(layout, shape.center);
+    context.beginPath();
+    context.arc(center.x, center.y, shape.radius * layout.canvasHeight, 0, Math.PI * 2);
+    return;
+  }
+  const canvasPoints = shape.points.map((point) => enginePointToCanvasPoint(layout, point));
+  context.beginPath();
+  canvasPoints.forEach((point, index) => {
+    if (index === 0) {
+      context.moveTo(point.x, point.y);
+    } else {
+      context.lineTo(point.x, point.y);
+    }
+  });
+  context.closePath();
+}
+
+/** 画一块剪影。expansion 是往外多画出去多少像素，用来先描一圈深色的边。 */
+function paintSilhouetteShape(
+  context: CanvasRenderingContext2D,
+  shape: SilhouetteShape,
+  layout: ViewLayout,
+  color: string,
+  expansion: number,
+): void {
+  const unit = layout.canvasHeight;
+  traceSilhouetteShape(context, shape, layout);
+  context.fillStyle = color;
+  context.strokeStyle = color;
+  context.lineJoin = 'round';
+  context.lineCap = 'round';
+  if (shape.kind === 'stroke') {
+    context.lineWidth = shape.width * unit + expansion * 2;
+    context.stroke();
+    return;
+  }
+  if (shape.kind === 'circle') {
+    context.fill();
+    if (expansion > 0) {
+      context.lineWidth = expansion * 2;
+      context.stroke();
+    }
+    return;
+  }
+  context.fill();
+  context.lineWidth = shape.cornerWidth * unit + expansion * 2;
+  context.stroke();
+}
+
+function resolvePartMatchRatio(
+  keypointIndices: readonly number[],
+  jointErrors: GuidanceFrame['jointErrors'],
+  errorTolerance: number,
+): number {
+  return Math.min(
+    ...keypointIndices.map((keypointIndex) => {
+      const jointError = jointErrors[keypointIndex];
+      return jointError == null ? 1 : Math.max(0, 1 - jointError / errorTolerance);
+    }),
+  );
+}
+
+/** 画引导小人：半透明的人形剪影，每一块按离目标有多远着色。小人跟着本人走，看起来像贴在身上。 */
 export function drawGuidance(
   context: CanvasRenderingContext2D,
   frame: GuidanceFrame,
@@ -168,71 +234,30 @@ export function drawGuidance(
   if (!ghost) {
     return;
   }
-  const unit = layout.canvasHeight;
-  const errorTolerance = DEFAULT_GUIDANCE_OPTIONS.errorTolerance;
-  // 引擎给的是引擎坐标（画布高度为 1），画之前要换算成画布像素。
-  const toCanvasPoint = (enginePoint: { x: number; y: number }) =>
-    enginePointToCanvasPoint(layout, enginePoint);
-  const resolveKeypointMatchRatio = (keypointIndex: number): number => {
-    const jointError = jointErrors[keypointIndex];
-    return jointError == null ? 1 : Math.max(0, 1 - jointError / errorTolerance);
-  };
-  // 一根骨头按两端里偏得更多的那端着色，一眼能看出是哪一段没对上。
-  const resolveBoneMatchRatio = (boneName: BoneName): number =>
-    Math.min(
-      ...BONE_KEYPOINT_INDICES[boneName].map((keypointIndex) =>
-        keypointIndex === null ? 1 : resolveKeypointMatchRatio(keypointIndex),
-      ),
-    );
-
-  const boneWidth = unit * 0.012;
-  const canvasBones = ghost.bones.map((bone) => ({
-    name: bone.name,
-    start: toCanvasPoint(bone.start),
-    end: toCanvasPoint(bone.end),
-  }));
-
-  context.globalAlpha = GHOST_ALPHA;
-  canvasBones.forEach((bone) => {
-    strokeSegment(context, bone.start, bone.end, 'rgba(0, 0, 0, 0.5)', boneWidth * 1.8);
-  });
-  canvasBones.forEach((bone) => {
-    strokeSegment(
-      context,
-      bone.start,
-      bone.end,
-      resolveMatchColor(resolveBoneMatchRatio(bone.name)),
-      boneWidth,
-    );
-  });
-
-  // 头画成沿着脖子方向的一个圆，大小和鼻子到肩的距离成比例。
-  const nose = ghost.joints[KeypointIndex.Nose];
   const leftShoulder = ghost.joints[KeypointIndex.LeftShoulder];
   const rightShoulder = ghost.joints[KeypointIndex.RightShoulder];
-  if (nose && leftShoulder && rightShoulder) {
-    const nosePosition = toCanvasPoint(nose);
-    const shoulderMidpoint = toCanvasPoint({
-      x: (leftShoulder.x + rightShoulder.x) / 2,
-      y: (leftShoulder.y + rightShoulder.y) / 2,
-    });
-    const neckVector = {
-      x: nosePosition.x - shoulderMidpoint.x,
-      y: nosePosition.y - shoulderMidpoint.y,
-    };
-    const neckLength = Math.hypot(neckVector.x, neckVector.y) || 1;
-    const headRadius = neckLength * 0.42;
-    context.beginPath();
-    context.arc(
-      nosePosition.x + (neckVector.x / neckLength) * headRadius * 0.95,
-      nosePosition.y + (neckVector.y / neckLength) * headRadius * 0.95,
-      headRadius,
-      0,
-      Math.PI * 2,
+  const shoulderWidth =
+    leftShoulder && rightShoulder ? distanceBetween(leftShoulder, rightShoulder) : 0;
+  const parts = buildSilhouette(ghost, shoulderWidth);
+  const { errorTolerance } = DEFAULT_GUIDANCE_OPTIONS;
+  parts.forEach((part) => {
+    const color = resolveMatchColor(
+      resolvePartMatchRatio(part.keypointIndices, jointErrors, errorTolerance),
     );
-    context.lineWidth = boneWidth;
-    context.strokeStyle = resolveMatchColor(resolveKeypointMatchRatio(KeypointIndex.Nose));
-    context.stroke();
-  }
+    context.globalAlpha = SILHOUETTE_OUTLINE_ALPHA;
+    part.shapes.forEach((shape) => {
+      paintSilhouetteShape(
+        context,
+        shape,
+        layout,
+        SILHOUETTE_OUTLINE_COLOR,
+        SILHOUETTE_OUTLINE_WIDTH,
+      );
+    });
+    context.globalAlpha = SILHOUETTE_FILL_ALPHA;
+    part.shapes.forEach((shape) => {
+      paintSilhouetteShape(context, shape, layout, color, 0);
+    });
+  });
   context.globalAlpha = 1;
 }
