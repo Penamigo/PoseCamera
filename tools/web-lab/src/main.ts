@@ -1,11 +1,15 @@
 import {
   DEFAULT_AUTO_SHUTTER_CONFIG,
   FRAMING_HINT_TEXT,
+  SCENE_LABELS,
+  isSceneId,
+  pickTemplateForScene,
   type GuidanceFrame,
   type PoseTemplate,
 } from '../../../src/core';
 import { BenchApp, type BenchSettings, type BenchSnapshot } from './benchApp';
 import { PoseDetector } from './poseDetector';
+import { SceneClassifier } from './sceneClassifier';
 import {
   deleteSavedTemplate,
   isBuiltInTemplate,
@@ -58,6 +62,9 @@ const elements = {
   startCameraButton: getRequiredElement<HTMLButtonElement>('startCameraButton'),
   photoFileInput: getRequiredElement<HTMLInputElement>('photoFileInput'),
   controlBar: getRequiredElement<HTMLElement>('controlBar'),
+  sceneBadge: getRequiredElement<HTMLDivElement>('sceneBadge'),
+  posePanelButton: getRequiredElement<HTMLButtonElement>('posePanelButton'),
+  posePanel: getRequiredElement<HTMLDivElement>('posePanel'),
   guideModeButton: getRequiredElement<HTMLButtonElement>('guideModeButton'),
   captureModeButton: getRequiredElement<HTMLButtonElement>('captureModeButton'),
   templateSelect: getRequiredElement<HTMLSelectElement>('templateSelect'),
@@ -92,7 +99,12 @@ function getRequiredElement<T extends HTMLElement>(elementId: string): T {
 
 let bench: BenchApp | null = null;
 let templates: PoseTemplate[] = [];
-let selectedTemplateId = NO_TEMPLATE_VALUE;
+/** 用户手动选的模板；null 表示自动跟随场景识别。 */
+let manualTemplateId: string | null = null;
+/** 当前真正交给引擎的模板，换了模板才重建引导。 */
+let appliedTemplateId: string | null = null;
+/** 场景识别去抖之后当前生效的场景。 */
+let activeSceneId: string | null = null;
 let settings: BenchSettings = {
   // 实测 MediaPipe 的「左」就是本人的左（把 left_shoulder 标在正面站立者的右手那侧），所以不用交换。
   doesDetectorNameImageLeft: false,
@@ -136,11 +148,23 @@ function resolveStatusText(snapshot: BenchSnapshot): string | null {
   if (snapshot.framesProcessed === 0) {
     return '正在等待画面';
   }
+  if (appliedTemplateId === null) {
+    return activeSceneId === null ? '正在识别场景…' : '这个场景暂时没有合适的姿势';
+  }
   if (!snapshot.pose) {
     return '没有检测到人';
   }
   const framingHint = snapshot.frame?.framingHint;
   return framingHint ? FRAMING_HINT_TEXT[framingHint] : null;
+}
+
+function renderSceneBadge(): void {
+  const sceneLabel = activeSceneId && isSceneId(activeSceneId) ? SCENE_LABELS[activeSceneId] : null;
+  const activeTemplate = templates.find((template) => template.id === appliedTemplateId);
+  const poseLabel = activeTemplate ? activeTemplate.name : '等待识别';
+  const manualLabel = manualTemplateId === null ? '' : '手动 · ';
+  elements.sceneBadge.textContent =
+    `${sceneLabel ? `场景：${sceneLabel}` : '正在识别场景…'} · ${manualLabel}${poseLabel}`;
 }
 
 function renderStatusBanner(statusText: string | null): void {
@@ -149,6 +173,13 @@ function renderStatusBanner(statusText: string | null): void {
 }
 
 function renderSnapshot(snapshot: BenchSnapshot): void {
+  if (snapshot.sceneId !== activeSceneId) {
+    activeSceneId = snapshot.sceneId;
+    if (manualTemplateId === null && applyTemplateForCurrentState()) {
+      // 换了模板时 setTemplate 会重画并再次进入这里，那一轮已经用新模板渲染过了。
+      return;
+    }
+  }
   const { frame } = snapshot;
   const { threshold, releaseThreshold } = DEFAULT_AUTO_SHUTTER_CONFIG;
   if (isWaitingForPoseReset && (!frame?.isPersonTracked || frame.score < releaseThreshold)) {
@@ -168,6 +199,7 @@ function renderSnapshot(snapshot: BenchSnapshot): void {
     : '0%';
 
   renderStatusBanner(resolveStatusText(snapshot));
+  renderSceneBadge();
 
   elements.debugPanel.hidden = !settings.isDebugSkeletonVisible;
   elements.debugPanel.textContent = settings.isDebugSkeletonVisible
@@ -179,31 +211,51 @@ function renderSnapshot(snapshot: BenchSnapshot): void {
 
 function renderTemplateSelect(): void {
   elements.templateSelect.replaceChildren();
-  const noTemplateOption = document.createElement('option');
-  noTemplateOption.value = NO_TEMPLATE_VALUE;
-  noTemplateOption.textContent = '不选模板';
-  elements.templateSelect.append(noTemplateOption);
+  const autoOption = document.createElement('option');
+  autoOption.value = NO_TEMPLATE_VALUE;
+  autoOption.textContent = '自动（跟随场景）';
+  elements.templateSelect.append(autoOption);
   templates.forEach((template) => {
     const option = document.createElement('option');
     option.value = template.id;
     option.textContent = template.name;
     elements.templateSelect.append(option);
   });
-  elements.templateSelect.value = selectedTemplateId;
+  elements.templateSelect.value = manualTemplateId ?? NO_TEMPLATE_VALUE;
+}
+
+/** 按当前场景（或用户手动选的模板）算出该用哪个模板。 */
+function resolveEffectiveTemplate(): PoseTemplate | null {
+  if (manualTemplateId) {
+    return templates.find((template) => template.id === manualTemplateId) ?? null;
+  }
+  return pickTemplateForScene(templates, activeSceneId);
+}
+
+/** 把当前该用的模板交给引擎；模板真的换了才重建引导，返回是否换了。 */
+function applyTemplateForCurrentState(): boolean {
+  const template = resolveEffectiveTemplate();
+  const nextId = template?.id ?? null;
+  renderTemplateSelect();
+  refreshDeleteTemplateButton();
+  renderSceneBadge();
+  if (nextId === appliedTemplateId) {
+    return false;
+  }
+  appliedTemplateId = nextId;
+  requireBench().setTemplate(template);
+  return true;
 }
 
 function applyTemplates(nextTemplates: PoseTemplate[]): void {
   templates = nextTemplates;
-  const isSelectedTemplateAvailable = templates.some(
-    (template) => template.id === selectedTemplateId,
-  );
-  if (!isSelectedTemplateAvailable) {
-    selectedTemplateId = templates[0]?.id ?? NO_TEMPLATE_VALUE;
+  if (
+    manualTemplateId !== null
+    && !templates.some((template) => template.id === manualTemplateId)
+  ) {
+    manualTemplateId = null;
   }
-  renderTemplateSelect();
-  requireBench().setTemplate(
-    templates.find((template) => template.id === selectedTemplateId) ?? null,
-  );
+  applyTemplateForCurrentState();
 }
 
 function setMode(mode: 'guide' | 'capture'): void {
@@ -216,10 +268,11 @@ function setMode(mode: 'guide' | 'capture'): void {
 }
 
 function refreshDeleteTemplateButton(): void {
+  const effectiveTemplateId = manualTemplateId ?? appliedTemplateId;
   elements.deleteTemplateButton.disabled =
     elements.captureTools.hidden !== false
     || !templates.some(
-      (template) => template.id === selectedTemplateId && !isBuiltInTemplate(template),
+      (template) => template.id === effectiveTemplateId && !isBuiltInTemplate(template),
     );
 }
 
@@ -359,6 +412,9 @@ function bindEvents(): void {
     }
     void showPhotoFile(photoFile);
   });
+  elements.posePanelButton.addEventListener('click', () => {
+    elements.posePanel.hidden = !elements.posePanel.hidden;
+  });
   elements.guideModeButton.addEventListener('click', () => setMode('guide'));
   elements.captureModeButton.addEventListener('click', () => setMode('capture'));
   elements.templateSelect.addEventListener('change', () => {
@@ -409,12 +465,8 @@ async function showPhotoFile(photoFile: File): Promise<void> {
 }
 
 function selectTemplate(templateId: string | null): void {
-  selectedTemplateId = templateId ?? NO_TEMPLATE_VALUE;
-  renderTemplateSelect();
-  const selectedTemplate =
-    templates.find((template) => template.id === selectedTemplateId) ?? null;
-  requireBench().setTemplate(selectedTemplate);
-  refreshDeleteTemplateButton();
+  manualTemplateId = templateId ?? null;
+  applyTemplateForCurrentState();
 }
 
 function updateSettings(partialSettings: Partial<BenchSettings>): void {
@@ -426,12 +478,16 @@ function updateSettings(partialSettings: Partial<BenchSettings>): void {
 function saveCurrentPoseAsTemplate(): void {
   const templateName = elements.templateNameInput.value.trim() || `姿势 ${templates.length + 1}`;
   try {
-    const template = requireBench().captureCurrentPoseAsTemplate(
+    const capturedTemplate = requireBench().captureCurrentPoseAsTemplate(
       `saved-${Date.now().toString(36)}`,
       templateName,
     );
+    const template: PoseTemplate = {
+      ...capturedTemplate,
+      sceneIds: activeSceneId ? [activeSceneId] : [],
+    };
     saveTemplate(template);
-    selectedTemplateId = template.id;
+    manualTemplateId = template.id;
     applyTemplates(loadAllTemplates());
     setMode('guide');
     showStatus(`已保存「${templateName}」。换个人或者换个位置，照着做一遍。`);
@@ -441,14 +497,15 @@ function saveCurrentPoseAsTemplate(): void {
 }
 
 function deleteSelectedTemplate(): void {
+  const effectiveTemplateId = manualTemplateId ?? appliedTemplateId;
   const selectedTemplate = templates.find(
-    (template) => template.id === selectedTemplateId,
+    (template) => template.id === effectiveTemplateId,
   );
   if (!selectedTemplate || isBuiltInTemplate(selectedTemplate)) {
     return;
   }
   deleteSavedTemplate(selectedTemplate.id);
-  selectedTemplateId = NO_TEMPLATE_VALUE;
+  manualTemplateId = null;
   applyTemplates(loadAllTemplates());
   setMode('capture');
   showStatus(`已删除「${selectedTemplate.name}」。`);
@@ -474,9 +531,16 @@ async function bootstrap(): Promise<void> {
   elements.startCameraButton.disabled = true;
   elements.startCameraButton.textContent = '正在加载姿态识别…';
   try {
+    let sceneClassifier: SceneClassifier | null = null;
+    try {
+      sceneClassifier = await SceneClassifier.create(VENDOR_BASE_URL);
+    } catch (sceneError) {
+      console.warn('场景识别初始化失败，需要在「姿势」面板里手动选模板。', sceneError);
+    }
     const detector = await PoseDetector.create(VENDOR_BASE_URL);
     bench = new BenchApp({
       detector,
+      sceneClassifier,
       videoElement: elements.videoElement,
       videoCanvas: elements.videoCanvas,
       overlayCanvas: elements.overlayCanvas,

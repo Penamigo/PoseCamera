@@ -182,8 +182,23 @@
         background: rgba(255, 255, 255, 0.12);
       }
 
-      #captureTools {
+      #sceneBadge {
+        flex: 1;
+        min-width: 0;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.12);
+        font-size: 14px;
+        line-height: 1.35;
+      }
+
+      #posePanel {
         top: calc(var(--safe-top) + 112px);
+        z-index: 19;
+      }
+
+      #captureTools {
+        margin-top: 10px;
       }
 
       #captureTools input {
@@ -327,11 +342,8 @@
 
     <header id="controlBar" hidden>
       <div class="row">
-        <div class="segmented">
-          <button id="guideModeButton" class="selected">引导</button>
-          <button id="captureModeButton">采集</button>
-        </div>
-        <select id="templateSelect" aria-label="姿势模板"></select>
+        <div id="sceneBadge">正在识别场景…</div>
+        <button id="posePanelButton">姿势</button>
       </div>
       <div class="row">
         <button id="switchCameraButton">切到后置</button>
@@ -340,10 +352,19 @@
       </div>
     </header>
 
-    <div id="captureTools" class="panel" hidden>
-      <input id="templateNameInput" type="text" placeholder="给这个姿势起个名字" maxlength="20" />
-      <button id="saveTemplateButton" class="primary">把当前姿势存为模板</button>
-      <button id="deleteTemplateButton">删除当前选中的模板</button>
+    <div id="posePanel" class="panel" hidden>
+      <div class="row">
+        <div class="segmented">
+          <button id="guideModeButton" class="selected">引导</button>
+          <button id="captureModeButton">采集</button>
+        </div>
+        <select id="templateSelect" aria-label="姿势模板"></select>
+      </div>
+      <div id="captureTools" hidden>
+        <input id="templateNameInput" type="text" placeholder="给这个姿势起个名字" maxlength="20" />
+        <button id="saveTemplateButton" class="primary">把当前姿势存为模板</button>
+        <button id="deleteTemplateButton">删除当前选中的模板</button>
+      </div>
     </div>
 
     <div id="statusBanner" hidden></div>

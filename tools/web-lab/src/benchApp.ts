@@ -1,9 +1,15 @@
 import {
+  DEFAULT_SCENE_SWITCH_CONFIG,
   GuidanceSession,
+  createSceneSwitchStatus,
+  reduceSceneObservation,
+  resolveSceneObservation,
   swapPoseSides,
   type GuidanceFrame,
   type Pose,
   type PoseTemplate,
+  type SceneClassifierOutput,
+  type SceneSwitchStatus,
 } from '../../../src/core';
 import { PoseDetector } from './poseDetector';
 import {
@@ -12,6 +18,7 @@ import {
   type DetectedLandmark,
 } from './poseMapping';
 import { drawDebugSkeleton, drawGuidance, drawSourceFrame } from './renderer';
+import { SceneClassifier } from './sceneClassifier';
 import { computeViewLayout, imagePointToEnginePoint, type ViewLayout } from './viewLayout';
 
 export type BenchMode = 'guide' | 'capture';
@@ -32,6 +39,12 @@ export interface BenchSnapshot {
   pose: Pose | null;
   frame: GuidanceFrame | null;
   detectedLandmarks: readonly DetectedLandmark[] | null;
+  /** 场景分类器最近一次的原始输出，还没跑过分类时为 null。 */
+  sceneObservation: SceneClassifierOutput | null;
+  /** 去抖之后当前生效的场景，没认出来时为 null。 */
+  sceneId: string | null;
+  /** 当前引导用的模板，没有模板时为 null。 */
+  templateId: string | null;
   delegate: 'GPU' | 'CPU';
   detectionMilliseconds: number;
   framesProcessed: number;
@@ -39,6 +52,7 @@ export interface BenchSnapshot {
 
 interface BenchAppDependencies {
   detector: PoseDetector;
+  sceneClassifier: SceneClassifier | null;
   videoElement: HTMLVideoElement;
   videoCanvas: HTMLCanvasElement;
   overlayCanvas: HTMLCanvasElement;
@@ -50,6 +64,13 @@ interface BenchAppDependencies {
 const MAXIMUM_DEVICE_PIXEL_RATIO = 2;
 /** 检测耗时取滑动平均，单帧的抖动不至于让显示的数字乱跳。 */
 const DETECTION_TIME_SMOOTHING = 0.1;
+/** 场景类型允许隔几秒刷新一次。 */
+const SCENE_CLASSIFICATION_INTERVAL_MS = 2000;
+/** 静态图片只有一次分类结果，可信度达标就直接采用。 */
+const SINGLE_IMAGE_SCENE_SWITCH_CONFIG = {
+  ...DEFAULT_SCENE_SWITCH_CONFIG,
+  instantConfidence: 0,
+};
 const CAPTURE_FORMAT = 'image/jpeg';
 const CAPTURE_QUALITY = 0.92;
 
@@ -61,6 +82,8 @@ function isFrameFresh(video: HTMLVideoElement): boolean {
 
 export class BenchApp {
   private readonly detector: PoseDetector;
+
+  private readonly sceneClassifier: SceneClassifier | null;
 
   private readonly videoElement: HTMLVideoElement;
 
@@ -104,6 +127,14 @@ export class BenchApp {
 
   private lastDetectedLandmarks: readonly DetectedLandmark[] | null = null;
 
+  private sceneStatus: SceneSwitchStatus = createSceneSwitchStatus('');
+
+  private lastSceneObservation: SceneClassifierOutput | null = null;
+
+  private lastSceneClassifiedAtMs = Number.NEGATIVE_INFINITY;
+
+  private activeTemplateId: string | null = null;
+
   private detectionMilliseconds = 0;
 
   private framesProcessed = 0;
@@ -112,6 +143,7 @@ export class BenchApp {
 
   constructor(dependencies: BenchAppDependencies) {
     this.detector = dependencies.detector;
+    this.sceneClassifier = dependencies.sceneClassifier;
     this.videoElement = dependencies.videoElement;
     this.videoCanvas = dependencies.videoCanvas;
     this.videoContext = dependencies.videoCanvas.getContext('2d') as CanvasRenderingContext;
@@ -176,6 +208,9 @@ export class BenchApp {
     this.mediaStream = null;
     this.videoElement.srcObject = null;
     this.stillImage = null;
+    this.sceneStatus = createSceneSwitchStatus('');
+    this.lastSceneObservation = null;
+    this.lastSceneClassifiedAtMs = Number.NEGATIVE_INFINITY;
   }
 
   setMode(mode: BenchMode): void {
@@ -190,6 +225,7 @@ export class BenchApp {
   }
 
   setTemplate(template: PoseTemplate | null): void {
+    this.activeTemplateId = template?.id ?? null;
     if (!template) {
       this.guidanceSession = null;
       this.lastFrame = null;
@@ -277,6 +313,9 @@ export class BenchApp {
       pose: this.lastPose,
       frame: this.lastFrame,
       detectedLandmarks: this.lastDetectedLandmarks,
+      sceneObservation: this.lastSceneObservation,
+      sceneId: this.sceneStatus.activeSceneId || null,
+      templateId: this.activeTemplateId,
       delegate: this.detector.delegate,
       detectionMilliseconds: this.detectionMilliseconds,
       framesProcessed: this.framesProcessed,
@@ -316,10 +355,41 @@ export class BenchApp {
       const detectionStartedAt = performance.now();
       const landmarks = this.detector.detectVideo(video, detectionStartedAt);
       this.recordDetectionTime(performance.now() - detectionStartedAt, true);
+      this.updateSceneFromSource(video, false);
       this.presentDetection(landmarks, layout);
     }
     window.requestAnimationFrame(this.renderCameraFrame);
   };
+
+  /** 识别当前画面的场景。摄像头画面隔两秒识别一次，静态照片算一次就立即生效。 */
+  private updateSceneFromSource(
+    source: HTMLVideoElement | HTMLImageElement,
+    isSingleShot: boolean,
+  ): void {
+    if (!this.sceneClassifier) {
+      return;
+    }
+    const now = performance.now();
+    if (!isSingleShot && now - this.lastSceneClassifiedAtMs < SCENE_CLASSIFICATION_INTERVAL_MS) {
+      return;
+    }
+    this.lastSceneClassifiedAtMs = now;
+    let output: SceneClassifierOutput;
+    try {
+      output = this.sceneClassifier.classify(source);
+    } catch {
+      return;
+    }
+    this.lastSceneObservation = output;
+    const config = isSingleShot
+      ? SINGLE_IMAGE_SCENE_SWITCH_CONFIG
+      : DEFAULT_SCENE_SWITCH_CONFIG;
+    this.sceneStatus = reduceSceneObservation(
+      this.sceneStatus,
+      resolveSceneObservation(output),
+      config,
+    );
+  }
 
   private presentStillImage(): void {
     const image = this.stillImage;
@@ -337,6 +407,7 @@ export class BenchApp {
     const detectionStartedAt = performance.now();
     const landmarks = this.detector.detectImage(image);
     this.recordDetectionTime(performance.now() - detectionStartedAt, false);
+    this.updateSceneFromSource(image, true);
     this.presentDetection(landmarks, layout);
   }
 

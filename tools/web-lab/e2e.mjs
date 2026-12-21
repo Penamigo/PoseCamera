@@ -276,10 +276,10 @@ async function run() {
     session.on('Runtime.exceptionThrown', ({ exceptionDetails }) => {
       consoleErrors.push(exceptionDetails.exception?.description ?? exceptionDetails.text);
     });
-    session.on('Runtime.consoleAPICalled', ({ type, arguments_ }) => {
+    session.on('Runtime.consoleAPICalled', ({ type, args }) => {
       if (type === 'error') {
         consoleErrors.push(
-          arguments_
+          (args ?? [])
             .map((argument) => argument.value ?? argument.description)
             .join(' '),
         );
@@ -336,6 +336,35 @@ async function run() {
     }
     await session.takeScreenshot('01-detected-skeleton.png');
 
+    /** 镜像显示时，引擎坐标画到画布上的横坐标。 */
+    const resolveMirroredCanvasX = (pose) =>
+      snapshot.layout.canvasWidth - pose.x * snapshot.layout.canvasHeight;
+    const showImageAndWaitForNextFrame = async (imageUrl, options) => {
+      const framesBefore = snapshot.framesProcessed;
+      await session.evaluate(
+        `window.poseLab.useImageSource(${JSON.stringify(imageUrl)}, ${JSON.stringify(options)})`,
+      );
+      snapshot = await pollUntil(
+        getSnapshot,
+        (value) => value.framesProcessed > framesBefore,
+        '新照片处理完',
+        STEP_TIMEOUT_MS,
+      );
+    };
+
+    // 先用风景照确认场景识别和按场景自动挑姿势的整条链路是通的。
+    await showImageAndWaitForNextFrame(`${baseUrl}/samples/${SAMPLES.noPerson}`);
+    const sceneLabelsText = (snapshot.sceneObservation?.labels ?? [])
+      .slice(0, 5)
+      .map((label) => `${label.identifier} ${label.confidence.toFixed(2)}`)
+      .join('，');
+    checks.add(
+      '风景照里识别出户外场景，并按场景自动选了内置姿势',
+      snapshot.sceneId === 'outdoor' && snapshot.templateId === 'builtin-arms-up',
+      `场景 ${snapshot.sceneId ?? '未识别'}，姿势 ${snapshot.templateId ?? '无'}，标签：${sceneLabelsText}`,
+    );
+    await showImageAndWaitForNextFrame(standingImageUrl);
+
     // 照片里的人面向镜头，她的左肩在画面右侧。看检测器把哪个叫「左」，就知道它按画面还是按本人命名。
     const [detectorLeftShoulder, detectorRightShoulder] = snapshot.detectedLandmarks
       ? [snapshot.detectedLandmarks[11], snapshot.detectedLandmarks[12]]
@@ -372,22 +401,6 @@ async function run() {
     );
     const unmirroredPose = snapshot.pose;
     await session.takeScreenshot('02-guide-same-pose.png');
-
-    /** 镜像显示时，引擎坐标画到画布上的横坐标。 */
-    const resolveMirroredCanvasX = (pose) =>
-      snapshot.layout.canvasWidth - pose.x * snapshot.layout.canvasHeight;
-    const showImageAndWaitForNextFrame = async (imageUrl, options) => {
-      const framesBefore = snapshot.framesProcessed;
-      await session.evaluate(
-        `window.poseLab.useImageSource(${JSON.stringify(imageUrl)}, ${JSON.stringify(options)})`,
-      );
-      snapshot = await pollUntil(
-        getSnapshot,
-        (value) => value.framesProcessed > framesBefore,
-        '新照片处理完',
-        STEP_TIMEOUT_MS,
-      );
-    };
 
     await showImageAndWaitForNextFrame(standingImageUrl, { mirror: true });
     checks.add(

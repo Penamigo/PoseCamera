@@ -1,4 +1,4 @@
-import type { Framing, PoseTemplate } from '../../../src/core';
+import { SceneId, type Framing, type PoseTemplate } from '../../../src/core';
 import {
   buildStandingPerson,
   hideKeypoints,
@@ -38,6 +38,7 @@ function createBuiltInTemplates(): PoseTemplate[] {
         leftArmDirection: [-0.5, -0.866],
         rightArmDirection: [0.5, -0.866],
       }),
+      [SceneId.Outdoor],
     ),
     createTemplateFromPose(
       'builtin-t-pose',
@@ -48,6 +49,7 @@ function createBuiltInTemplates(): PoseTemplate[] {
         leftArmDirection: [-1, 0],
         rightArmDirection: [1, 0],
       }),
+      [SceneId.Street, SceneId.Outdoor],
     ),
     createTemplateFromPose(
       'builtin-hands-on-hips',
@@ -58,6 +60,7 @@ function createBuiltInTemplates(): PoseTemplate[] {
         RightElbow: [0.385, 0.27],
         RightWrist: [0.275, 0.33],
       }),
+      [SceneId.Indoor, SceneId.Street],
     ),
     createTemplateFromPose(
       'builtin-selfie-hand-by-face',
@@ -66,6 +69,7 @@ function createBuiltInTemplates(): PoseTemplate[] {
         LeftElbow: [0.135, 0.33],
         LeftWrist: [0.222, 0.16],
       }),
+      [SceneId.Cafe, SceneId.Indoor],
     ),
     createTemplateFromPose(
       'builtin-selfie-hands-on-cheeks',
@@ -76,6 +80,7 @@ function createBuiltInTemplates(): PoseTemplate[] {
         RightElbow: [0.375, 0.36],
         RightWrist: [0.278, 0.19],
       }),
+      [SceneId.Night, SceneId.Cafe],
     ),
   ];
 }
