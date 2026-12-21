@@ -37,6 +37,15 @@ export type {
   Pose,
 } from './poseModel';
 export type { Framing, PoseTemplate } from './poseTemplate';
+export {
+  SCENE_IDS,
+  SCENE_LABELS,
+  SceneId,
+  isSceneId,
+  pickTemplateForScene,
+  resolveSceneObservation,
+} from './scene';
+export type { SceneClassifierOutput, SceneLabel } from './scene';
 export { buildSilhouette } from './silhouette';
 export type {
   SilhouetteCircle,

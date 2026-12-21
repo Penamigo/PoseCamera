@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import ExpoModulesCore
 import QuartzCore
 import UIKit
@@ -12,7 +13,8 @@ import Vision
 public final class PoseCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDelegate {
   let onPose = EventDispatcher()
 
-  private static weak var lastActiveView: PoseCameraView?
+  // PoseCameraModule 拍照片时要拿到当前正在显示的视图，所以这里不能是 private。
+  static weak var lastActiveView: PoseCameraView?
 
   private let session = AVCaptureSession()
   private let sessionQueue = DispatchQueue(label: "posecamera.session")
@@ -28,10 +30,14 @@ public final class PoseCameraView: ExpoView, AVCaptureVideoDataOutputSampleBuffe
   private var isConfigured = false
   private var isDetectionBusy = false
   private var lastDetectionTime: CFTimeInterval = 0
+  private var lastSceneDetectionTime: CFTimeInterval = 0
   private var latestPixelBuffer: CVPixelBuffer?
 
   // 一秒识别十几次足够引导用，也给 JS 留出时间画界面。
   private let minimumDetectionInterval: CFTimeInterval = 1.0 / 12.0
+  // 场景类型允许隔几秒刷新一次，每一帧都跑图像分类太浪费。
+  private let minimumSceneDetectionInterval: CFTimeInterval = 3.0
+  private let maximumSceneLabelCount = 12
 
   // 顺序和引擎的 KeypointIndex 一致。
   private static let jointNames: [VNHumanBodyPoseObservation.JointName] = [
@@ -202,14 +208,38 @@ public final class PoseCameraView: ExpoView, AVCaptureVideoDataOutputSampleBuffe
     latestPixelBuffer = pixelBuffer
     let frameWidth = CVPixelBufferGetWidth(pixelBuffer)
     let frameHeight = CVPixelBufferGetHeight(pixelBuffer)
+    let isSceneDetectionDue = now - lastSceneDetectionTime >= minimumSceneDetectionInterval
 
-    let request = VNDetectHumanBodyPoseRequest()
+    let poseRequest = VNDetectHumanBodyPoseRequest()
+    let classifyRequest = isSceneDetectionDue ? VNClassifyImageRequest() : nil
+    var requests: [VNRequest] = [poseRequest]
+    if let classifyRequest = classifyRequest {
+      requests.append(classifyRequest)
+    }
     let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
     var landmarks: [[String: Double]]?
+    var sceneLabels: [[String: Any]]?
+    var brightness: Double?
+    if isSceneDetectionDue {
+      lastSceneDetectionTime = now
+    }
     do {
-      try handler.perform([request])
-      if let observation = request.results?.first {
+      try handler.perform(requests)
+      if let observation = poseRequest.results?.first {
         landmarks = Self.extractLandmarks(from: observation)
+      }
+      if let classifyRequest = classifyRequest {
+        let observations =
+          ((classifyRequest.results ?? []) as? [VNClassificationObservation] ?? [])
+            .sorted { $0.confidence > $1.confidence }
+            .prefix(maximumSceneLabelCount)
+        sceneLabels = observations.map { observation -> [String: Any] in
+          [
+            "identifier": observation.identifier,
+            "confidence": Double(observation.confidence),
+          ]
+        }
+        brightness = Self.averageBrightness(of: pixelBuffer, context: ciContext)
       }
     } catch {
       landmarks = nil
@@ -218,13 +248,47 @@ public final class PoseCameraView: ExpoView, AVCaptureVideoDataOutputSampleBuffe
       guard let self = self else {
         return
       }
-      self.onPose([
-        "landmarks": landmarks,
+      var payload: [String: Any] = [
         "frameWidth": frameWidth,
         "frameHeight": frameHeight,
-      ])
+      ]
+      if let landmarks = landmarks {
+        payload["landmarks"] = landmarks
+      } else {
+        payload["landmarks"] = NSNull()
+      }
+      if let sceneLabels = sceneLabels, let brightness = brightness {
+        payload["sceneLabels"] = sceneLabels
+        payload["brightness"] = brightness
+      }
+      self.onPose(payload)
       self.isDetectionBusy = false
     }
+  }
+
+  /** 画面平均亮度，0（纯黑）到 1（纯白）。用来判断是不是夜景。 */
+  private static func averageBrightness(of pixelBuffer: CVPixelBuffer, context: CIContext) -> Double {
+    let image = CIImage(cvPixelBuffer: pixelBuffer)
+    let parameters: [String: Any] = [
+      kCIInputImageKey: image,
+      kCIInputExtentKey: CIVector(cgRect: image.extent),
+    ]
+    guard let filter = CIFilter(name: "CIAreaAverage", parameters: parameters),
+          let outputImage = filter.outputImage else {
+      return 0.5
+    }
+    var bitmap = [UInt8](repeating: 0, count: 4)
+    context.render(
+      outputImage,
+      toBitmap: &bitmap,
+      rowBytes: 4,
+      bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+      format: .RGBA8,
+      colorSpace: CGColorSpaceCreateDeviceRGB()
+    )
+    let luminance =
+      0.299 * Double(bitmap[0]) + 0.587 * Double(bitmap[1]) + 0.114 * Double(bitmap[2])
+    return luminance / 255.0
   }
 
   private static func extractLandmarks(

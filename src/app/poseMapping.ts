@@ -40,14 +40,19 @@ export function mapLandmarksToPose(
 }
 
 /** 把此刻的姿势存成模板。看不清下半身就做成上半身模板，这样腿怎么放都不扣分。 */
-export function createTemplateFromPose(id: string, name: string, pose: Pose): PoseTemplate {
+export function createTemplateFromPose(
+  id: string,
+  name: string,
+  pose: Pose,
+  sceneIds: readonly string[] = [],
+): PoseTemplate {
   const isLowerBodyVisible = LOWER_BODY_KEYPOINT_INDICES.every(
     (keypointIndex) => pose[keypointIndex].confidence >= MINIMUM_CONFIDENCE_FOR_TEMPLATE,
   );
   return {
     id,
     name,
-    sceneIds: [],
+    sceneIds,
     framing: isLowerBodyVisible ? 'full' : 'upper',
     keypoints: pose.map((observation, keypointIndex) =>
       !isLowerBodyVisible && LOWER_BODY_KEYPOINT_INDICES.includes(keypointIndex)

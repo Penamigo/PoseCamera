@@ -5,10 +5,20 @@ import type { DetectedLandmark } from './poseMapping';
 
 export type CameraFacing = 'front' | 'back';
 
+/** 场景分类器给出的一个原始标签和可信度。 */
+export interface DetectedSceneLabel {
+  identifier: string;
+  confidence: number;
+}
+
 export interface PoseEvent {
   landmarks: DetectedLandmark[] | null;
   frameWidth: number;
   frameHeight: number;
+  /** 每隔几秒附带一次场景分类的原始标签。 */
+  sceneLabels?: DetectedSceneLabel[] | null;
+  /** 和 sceneLabels 一起给出的画面平均亮度，0 到 1。 */
+  brightness?: number | null;
 }
 
 export interface PoseCameraViewProps extends ViewProps {

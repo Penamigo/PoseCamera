@@ -1,4 +1,4 @@
-import type { PoseTemplate } from '../core';
+import { SceneId, type PoseTemplate } from '../core';
 import {
   buildStandingPerson,
   hideKeypoints,
@@ -15,7 +15,10 @@ const LOWER_BODY_KEYPOINT_NAMES = [
   'RightAnkle',
 ] as const;
 
-/** 内置的几个简单姿势，用户还没采集自己的模板之前先用这些把流程跑通。 */
+/**
+ * 内置的几个简单姿势，每个标上适合的场景。App 认出当前场景后按场景从这里自动挑，
+ * 用户自己的模板还没采集之前就靠它们把流程跑通。
+ */
 export function createBuiltInTemplates(): PoseTemplate[] {
   const standingPerson = buildStandingPerson({
     shoulderMidpoint: [0.25, 0.22],
@@ -33,6 +36,7 @@ export function createBuiltInTemplates(): PoseTemplate[] {
         leftArmDirection: [-0.5, -0.866],
         rightArmDirection: [0.5, -0.866],
       }),
+      [SceneId.Outdoor],
     ),
     createTemplateFromPose(
       'builtin-t-pose',
@@ -43,6 +47,7 @@ export function createBuiltInTemplates(): PoseTemplate[] {
         leftArmDirection: [-1, 0],
         rightArmDirection: [1, 0],
       }),
+      [SceneId.Street, SceneId.Outdoor],
     ),
     createTemplateFromPose(
       'builtin-hands-on-hips',
@@ -53,6 +58,7 @@ export function createBuiltInTemplates(): PoseTemplate[] {
         RightElbow: [0.385, 0.27],
         RightWrist: [0.275, 0.33],
       }),
+      [SceneId.Indoor, SceneId.Street],
     ),
     createTemplateFromPose(
       'builtin-selfie-hand-by-face',
@@ -61,6 +67,7 @@ export function createBuiltInTemplates(): PoseTemplate[] {
         LeftElbow: [0.135, 0.33],
         LeftWrist: [0.222, 0.16],
       }),
+      [SceneId.Cafe, SceneId.Indoor],
     ),
     createTemplateFromPose(
       'builtin-selfie-hands-on-cheeks',
@@ -71,6 +78,7 @@ export function createBuiltInTemplates(): PoseTemplate[] {
         RightElbow: [0.375, 0.36],
         RightWrist: [0.278, 0.19],
       }),
+      [SceneId.Night, SceneId.Cafe],
     ),
   ];
 }

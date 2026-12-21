@@ -8,18 +8,28 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import {
   DEFAULT_AUTO_SHUTTER_CONFIG,
   FRAMING_HINT_TEXT,
   GuidanceSession,
+  SCENE_LABELS,
+  createSceneSwitchStatus,
+  isSceneId,
+  pickTemplateForScene,
+  reduceSceneObservation,
+  resolveSceneObservation,
   type GuidanceFrame,
   type Point,
+  type Pose,
+  type PoseTemplate,
+  type SceneSwitchStatus,
 } from './src/core';
 import { SilhouetteOverlay } from './src/app/SilhouetteOverlay';
 import { createBuiltInTemplates } from './src/app/builtInTemplates';
-import { mapLandmarksToPose } from './src/app/poseMapping';
+import { createTemplateFromPose, mapLandmarksToPose } from './src/app/poseMapping';
 import {
   PoseCameraView,
   requestCameraPermission,
@@ -54,9 +64,9 @@ function resolveHintText(frame: GuidanceFrame, isAutoShutterEnabled: boolean): s
   return frame.score >= DEFAULT_AUTO_SHUTTER_CONFIG.threshold ? '姿势到位' : '';
 }
 
-function resolveStatusText(frame: GuidanceFrame | null): string | null {
+function resolveStatusText(frame: GuidanceFrame | null, hasTemplate: boolean): string | null {
   if (!frame) {
-    return '正在等待画面';
+    return hasTemplate ? '正在等待画面' : '正在识别场景…';
   }
   if (!frame.isPersonTracked) {
     return '没有检测到人';
@@ -64,12 +74,29 @@ function resolveStatusText(frame: GuidanceFrame | null): string | null {
   return frame.framingHint ? FRAMING_HINT_TEXT[frame.framingHint] : null;
 }
 
+function describeTemplateScenes(template: PoseTemplate): string {
+  const labels = template.sceneIds
+    .map((sceneId) => (isSceneId(sceneId) ? SCENE_LABELS[sceneId] : null))
+    .filter((label): label is string => label !== null);
+  return labels.length > 0 ? labels.join(' / ') : '通用';
+}
+
 export default function App(): React.ReactElement {
-  const templates = useMemo(() => createBuiltInTemplates(), []);
+  const builtInTemplates = useMemo(() => createBuiltInTemplates(), []);
+  const [savedTemplates, setSavedTemplates] = useState<PoseTemplate[]>([]);
+  const templates = useMemo(
+    () => [...builtInTemplates, ...savedTemplates],
+    [builtInTemplates, savedTemplates],
+  );
+
   const [permission, setPermission] = useState<PermissionState>('checking');
   const [facing, setFacing] = useState<CameraFacing>('front');
-  const [selectedTemplateId, setSelectedTemplateId] = useState(templates[0].id);
+  const [activeSceneId, setActiveSceneId] = useState<string | null>(null);
+  const [manualTemplateId, setManualTemplateId] = useState<string | null>(null);
   const [autoShutterEnabled, setAutoShutterEnabled] = useState(true);
+  const [isPosePanelVisible, setPosePanelVisible] = useState(false);
+  const [newTemplateName, setNewTemplateName] = useState('');
+  const [canCapturePose, setCanCapturePose] = useState(false);
   const [snapshot, setSnapshot] = useState<FrameSnapshot | null>(null);
   const [photoBase64, setPhotoBase64] = useState<string | null>(null);
 
@@ -78,9 +105,20 @@ export default function App(): React.ReactElement {
   facingRef.current = facing;
   const autoShutterEnabledRef = useRef(autoShutterEnabled);
   autoShutterEnabledRef.current = autoShutterEnabled;
+  const sceneStatusRef = useRef<SceneSwitchStatus>(createSceneSwitchStatus(''));
+  const activeSceneIdRef = useRef<string | null>(null);
   const sessionRef = useRef<GuidanceSession | null>(null);
+  const lastPoseRef = useRef<Pose | null>(null);
+  const canCapturePoseRef = useRef(false);
   const isWaitingForPoseResetRef = useRef(false);
   const isTakingPhotoRef = useRef(false);
+
+  const activeTemplate = useMemo(() => {
+    if (manualTemplateId) {
+      return templates.find((template) => template.id === manualTemplateId) ?? null;
+    }
+    return pickTemplateForScene(templates, activeSceneId);
+  }, [templates, manualTemplateId, activeSceneId]);
 
   const checkPermission = useCallback(async () => {
     setPermission('checking');
@@ -96,11 +134,16 @@ export default function App(): React.ReactElement {
   }, [checkPermission]);
 
   useEffect(() => {
-    const template = templates.find((item) => item.id === selectedTemplateId) ?? templates[0];
-    sessionRef.current = new GuidanceSession(template);
+    if (activeTemplate) {
+      const session = new GuidanceSession(activeTemplate);
+      session.setAutoShutterEnabled(autoShutterEnabledRef.current);
+      sessionRef.current = session;
+    } else {
+      sessionRef.current = null;
+    }
     isWaitingForPoseResetRef.current = false;
     setSnapshot(null);
-  }, [selectedTemplateId, templates]);
+  }, [activeTemplate]);
 
   useEffect(() => {
     sessionRef.current?.setAutoShutterEnabled(autoShutterEnabled);
@@ -123,13 +166,27 @@ export default function App(): React.ReactElement {
 
   const handlePose = useCallback(
     (event: { nativeEvent: PoseEvent }) => {
-      const { landmarks, frameWidth, frameHeight } = event.nativeEvent;
+      const { landmarks, frameWidth, frameHeight, sceneLabels, brightness } = event.nativeEvent;
+      if (sceneLabels && typeof brightness === 'number') {
+        const observation = resolveSceneObservation({ labels: sceneLabels, brightness });
+        const nextStatus = reduceSceneObservation(sceneStatusRef.current, observation);
+        sceneStatusRef.current = nextStatus;
+        const nextSceneId = nextStatus.activeSceneId || null;
+        if (nextSceneId !== activeSceneIdRef.current) {
+          activeSceneIdRef.current = nextSceneId;
+          setActiveSceneId(nextSceneId);
+        }
+      }
+
       const session = sessionRef.current;
       const stageSize = stageSizeRef.current;
-      if (!session || stageSize.width <= 0 || stageSize.height <= 0) {
-        return;
-      }
-      if (frameWidth <= 0 || frameHeight <= 0) {
+      if (
+        !session
+        || stageSize.width <= 0
+        || stageSize.height <= 0
+        || frameWidth <= 0
+        || frameHeight <= 0
+      ) {
         return;
       }
       const layout = computeViewLayout(
@@ -142,6 +199,12 @@ export default function App(): React.ReactElement {
       const toEnginePoint = (imageX: number, imageY: number): Point =>
         imagePointToEnginePoint(layout, imageX, imageY);
       const pose = mapLandmarksToPose(landmarks, toEnginePoint);
+      lastPoseRef.current = pose;
+      const hasPose = pose !== null;
+      if (hasPose !== canCapturePoseRef.current) {
+        canCapturePoseRef.current = hasPose;
+        setCanCapturePose(hasPose);
+      }
       const frame = session.processFrame(pose, performance.now());
       setSnapshot({ frame, layout });
 
@@ -173,8 +236,27 @@ export default function App(): React.ReactElement {
     isWaitingForPoseResetRef.current = true;
   }, []);
 
+  const saveCurrentPoseAsTemplate = useCallback(() => {
+    const pose = lastPoseRef.current;
+    if (!pose) {
+      return;
+    }
+    const fallbackName = `我的姿势 ${savedTemplates.length + 1}`;
+    const templateName = newTemplateName.trim() || fallbackName;
+    const sceneIds = activeSceneIdRef.current ? [activeSceneIdRef.current] : [];
+    const template = createTemplateFromPose(
+      `saved-${Date.now().toString(36)}`,
+      templateName,
+      pose,
+      sceneIds,
+    );
+    setSavedTemplates((previous) => [...previous, template]);
+    setManualTemplateId(template.id);
+    setNewTemplateName('');
+    setPosePanelVisible(false);
+  }, [newTemplateName, savedTemplates.length]);
+
   const frame = snapshot?.frame ?? null;
-  const layout = snapshot?.layout ?? null;
   const { threshold, releaseThreshold } = DEFAULT_AUTO_SHUTTER_CONFIG;
   const score = frame ? Math.round(frame.score) : 0;
   const scoreColor =
@@ -184,8 +266,11 @@ export default function App(): React.ReactElement {
         ? ALMOST_MATCHED_SCORE_COLOR
         : MATCHED_SCORE_COLOR;
   const hintText = frame ? resolveHintText(frame, autoShutterEnabled) : '';
-  const statusText = resolveStatusText(frame);
+  const statusText = resolveStatusText(frame, activeTemplate !== null);
   const progressPercent = frame ? Math.round(frame.autoShutter.progress * 100) : 0;
+  const activeSceneLabel =
+    activeSceneId && isSceneId(activeSceneId) ? SCENE_LABELS[activeSceneId] : null;
+  const isFollowingScene = manualTemplateId === null;
 
   return (
     <View style={styles.root}>
@@ -217,42 +302,20 @@ export default function App(): React.ReactElement {
           />
           {snapshot ? <SilhouetteOverlay frame={snapshot.frame} layout={snapshot.layout} /> : null}
           <View style={styles.topBar} pointerEvents="box-none">
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.templateRow}
-            >
-              {templates.map((template) => {
-                const isSelected = template.id === selectedTemplateId;
-                return (
-                  <Pressable
-                    key={template.id}
-                    style={[styles.chip, isSelected && styles.chipSelected]}
-                    onPress={() => setSelectedTemplateId(template.id)}
-                  >
-                    <Text style={[styles.chipText, isSelected && styles.chipTextSelected]}>
-                      {template.name}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-            <View style={styles.toolRow} pointerEvents="box-none">
-              <Pressable
-                style={styles.toolButton}
-                onPress={() => setFacing(facing === 'front' ? 'back' : 'front')}
-              >
-                <Text style={styles.toolText}>{facing === 'front' ? '切到后置' : '切到前置'}</Text>
-              </Pressable>
-              <Pressable
-                style={styles.toolButton}
-                onPress={() => setAutoShutterEnabled(!autoShutterEnabled)}
-              >
-                <Text style={styles.toolText}>
-                  {autoShutterEnabled ? '自动拍照：开' : '自动拍照：关'}
+            <View style={styles.sceneBadge}>
+              <Text style={styles.sceneText}>
+                {activeSceneLabel ? `场景：${activeSceneLabel}` : '正在识别场景…'}
+              </Text>
+              {activeTemplate ? (
+                <Text style={styles.poseText}>
+                  {isFollowingScene ? '' : '手动 · '}
+                  {activeTemplate.name}
                 </Text>
-              </Pressable>
+              ) : null}
             </View>
+            <Pressable style={styles.poseButton} onPress={() => setPosePanelVisible(true)}>
+              <Text style={styles.poseButtonText}>姿势</Text>
+            </Pressable>
           </View>
           {statusText ? (
             <View style={styles.statusBanner} pointerEvents="none">
@@ -265,10 +328,90 @@ export default function App(): React.ReactElement {
             <View style={styles.progressTrack}>
               <View style={[styles.progressFill, { width: `${progressPercent}%` }]} />
             </View>
-            <Pressable style={styles.shutter} onPress={() => void capturePhoto()} />
+            <View style={styles.controlsRow}>
+              <View style={styles.flipSpacer} />
+              <Pressable
+                style={styles.shutter}
+                accessibilityLabel="拍照"
+                onPress={() => void capturePhoto()}
+              />
+              <Pressable
+                style={styles.flipButton}
+                onPress={() => setFacing(facing === 'front' ? 'back' : 'front')}
+              >
+                <Text style={styles.flipText}>{facing === 'front' ? '切到后置' : '切到前置'}</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       ) : null}
+
+      <Modal
+        visible={isPosePanelVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPosePanelVisible(false)}
+      >
+        <View style={styles.panelBackdrop}>
+          <View style={styles.posePanel}>
+            <View style={styles.panelHeader}>
+              <Text style={styles.panelTitle}>姿势</Text>
+              <Pressable onPress={() => setPosePanelVisible(false)}>
+                <Text style={styles.panelDone}>完成</Text>
+              </Pressable>
+            </View>
+            <ScrollView showsVerticalScrollIndicator={false}>
+              <Pressable
+                style={[styles.optionRow, isFollowingScene && styles.optionRowSelected]}
+                onPress={() => setManualTemplateId(null)}
+              >
+                <Text style={styles.optionTitle}>自动（按场景推荐）</Text>
+                <Text style={styles.optionSub}>
+                  {activeSceneLabel ? `当前场景：${activeSceneLabel}` : '还在识别场景'}
+                </Text>
+              </Pressable>
+              {templates.map((template) => {
+                const isSelected = activeTemplate?.id === template.id;
+                return (
+                  <Pressable
+                    key={template.id}
+                    style={[styles.optionRow, isSelected && styles.optionRowSelected]}
+                    onPress={() => setManualTemplateId(template.id)}
+                  >
+                    <Text style={styles.optionTitle}>{template.name}</Text>
+                    <Text style={styles.optionSub}>{describeTemplateScenes(template)}</Text>
+                  </Pressable>
+                );
+              })}
+              <View style={styles.captureSection}>
+                <TextInput
+                  style={styles.templateInput}
+                  value={newTemplateName}
+                  onChangeText={setNewTemplateName}
+                  placeholder="给新姿势起个名字"
+                  placeholderTextColor="rgba(255, 255, 255, 0.45)"
+                  maxLength={20}
+                />
+                <Pressable
+                  style={[styles.primaryButton, !canCapturePose && styles.disabledButton]}
+                  disabled={!canCapturePose}
+                  onPress={saveCurrentPoseAsTemplate}
+                >
+                  <Text style={styles.primaryButtonText}>把当前姿势存为模板</Text>
+                </Pressable>
+              </View>
+              <Pressable
+                style={styles.optionRow}
+                onPress={() => setAutoShutterEnabled(!autoShutterEnabled)}
+              >
+                <Text style={styles.optionTitle}>匹配度达标自动拍照</Text>
+                <Text style={styles.optionSub}>{autoShutterEnabled ? '开' : '关'}</Text>
+              </Pressable>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       <Modal
         visible={photoBase64 !== null}
         transparent
@@ -318,28 +461,35 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  disabledButton: { opacity: 0.4 },
   primaryButtonText: { color: '#ffffff', fontSize: 17, fontWeight: '600' },
-  topBar: { position: 'absolute', top: 0, left: 0, right: 0, paddingTop: 56 },
-  templateRow: { paddingHorizontal: 12, gap: 8 },
-  chip: {
-    paddingHorizontal: 12,
-    minHeight: 36,
-    justifyContent: 'center',
-    borderRadius: 18,
-    backgroundColor: 'rgba(18, 18, 20, 0.7)',
+  topBar: {
+    position: 'absolute',
+    top: 56,
+    left: 12,
+    right: 12,
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
   },
-  chipSelected: { backgroundColor: '#ffffff' },
-  chipText: { color: '#ffffff', fontSize: 14 },
-  chipTextSelected: { color: '#000000', fontWeight: '600' },
-  toolRow: { flexDirection: 'row', gap: 8, paddingHorizontal: 12, marginTop: 8 },
-  toolButton: {
+  sceneBadge: {
     paddingHorizontal: 12,
-    minHeight: 36,
-    justifyContent: 'center',
-    borderRadius: 10,
+    paddingVertical: 8,
+    borderRadius: 12,
     backgroundColor: 'rgba(18, 18, 20, 0.7)',
+    maxWidth: '75%',
   },
-  toolText: { color: '#ffffff', fontSize: 14 },
+  sceneText: { color: '#ffffff', fontSize: 14 },
+  poseText: { color: 'rgba(255, 255, 255, 0.8)', fontSize: 13, marginTop: 2 },
+  poseButton: {
+    minHeight: 40,
+    paddingHorizontal: 16,
+    borderRadius: 20,
+    backgroundColor: 'rgba(18, 18, 20, 0.7)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  poseButtonText: { color: '#ffffff', fontSize: 15, fontWeight: '600' },
   statusBanner: {
     position: 'absolute',
     top: 150,
@@ -355,7 +505,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    paddingBottom: 30,
+    paddingBottom: 24,
     alignItems: 'center',
     gap: 6,
   },
@@ -375,14 +525,70 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255, 255, 255, 0.25)',
   },
   progressFill: { height: '100%', backgroundColor: '#34c759' },
-  shutter: {
+  controlsRow: {
+    width: '100%',
+    paddingHorizontal: 20,
     marginTop: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  flipSpacer: { width: 84 },
+  flipButton: {
+    width: 84,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  flipText: { color: '#ffffff', fontSize: 14, textShadowColor: '#000', textShadowRadius: 4 },
+  shutter: {
     width: 76,
     height: 76,
     borderRadius: 38,
     borderWidth: 4,
     borderColor: 'rgba(255, 255, 255, 0.45)',
     backgroundColor: '#ffffff',
+  },
+  panelBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    justifyContent: 'flex-end',
+  },
+  posePanel: {
+    maxHeight: '78%',
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 30,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    backgroundColor: '#1c1c1e',
+  },
+  panelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  panelTitle: { color: '#ffffff', fontSize: 19, fontWeight: '700' },
+  panelDone: { color: '#0a84ff', fontSize: 17 },
+  optionRow: {
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 8,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  optionRowSelected: { backgroundColor: 'rgba(10, 132, 255, 0.3)' },
+  optionTitle: { color: '#ffffff', fontSize: 16 },
+  optionSub: { color: 'rgba(255, 255, 255, 0.6)', fontSize: 13, marginTop: 2 },
+  captureSection: { marginTop: 8, marginBottom: 8, gap: 10 },
+  templateInput: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.25)',
+    color: '#ffffff',
+    fontSize: 16,
   },
   modalBackdrop: {
     flex: 1,
